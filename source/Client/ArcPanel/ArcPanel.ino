@@ -10,11 +10,18 @@
 #include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include "Secrets.h"
+#include "PanelDiscovery.h"
 
 // Waveshare ESP32-S3-Touch-LCD-2: ST7789 240x320 and CST816D (0x15).
 // Arduino IDE: ESP32S3 Dev Module, USB CDC On Boot disabled (preserve working configuration).
 // Install "GFX Library for Arduino" using Library Manager.
-static constexpr uint16_t SERVER_PORT = 5000;
+#if defined(SERVER_IP) && !defined(ARC_SERVER_FALLBACK_PORT)
+#define ARC_SERVER_FALLBACK_PORT 5000
+#endif
+
+PanelDiscovery panelDiscovery;
+bool browsingArcServer = false;
+String arcConnectionStatus = "Looking for ArcServer";
 static constexpr unsigned long SEND_MS = 2000;
 static constexpr unsigned long RETRY_MS = 5000;
 static constexpr size_t MAX_REPLY = 4096;
@@ -398,7 +405,7 @@ void updateSettingsTelemetry() {
  */
 void drawStatus() {
   String status = WiFi.status() != WL_CONNECTED ? "Wi-Fi offline" :
-                  client.connected() ? "TCP connected" : "TCP disconnected";
+                  client.connected() ? "TCP connected" : arcConnectionStatus;
   if (status == lastStatus) return;
   gfx->fillRect(0, 295, SCREEN_W, 25, BG);
   gfx->drawFastHLine(0, 295, SCREEN_W, PANEL);
@@ -730,18 +737,56 @@ void loop() {
     if (!client.connected()) {
       client.stop();
       receiveBuffer = "";
-      if (now - lastRetry >= RETRY_MS) {
+      PanelDiscovery::Result result{PanelDiscovery::Status::Failed, 0, 0, ESP_FAIL};
+      bool complete = browsingArcServer && panelDiscovery.Take(result);
+      if (!browsingArcServer && now - lastRetry >= RETRY_MS) {
         lastRetry = now;
-        logMessage("Connecting TCP...");
-        if (client.connect(SERVER_IP, SERVER_PORT, 2000)) {
-          logMessage("TCP connected");
-          if (!SendBuildInfo()) {
-            logMessage("BuildInfo send failed; reconnecting");
-            client.stop();
+        browsingArcServer = panelDiscovery.Start(deviceId);
+        if (browsingArcServer) arcConnectionStatus = "Looking for ArcServer";
+        else {
+          logMessage("mDNS startup failed");
+          complete = true;
+        }
+      }
+      if (complete) {
+        browsingArcServer = false;
+        lastRetry = now;
+        bool useEndpoint = result.status == PanelDiscovery::Status::Found;
+        IPAddress address(result.address);
+        uint16_t port = result.port;
+        if (result.status == PanelDiscovery::Status::Multiple) {
+          arcConnectionStatus = "Multiple ArcServers found";
+        } else if (result.status == PanelDiscovery::Status::Failed) {
+          arcConnectionStatus = "mDNS browse failed";
+          logMessage(String("mDNS error: ") + esp_err_to_name(result.error));
+        } else if (!useEndpoint) {
+          arcConnectionStatus = "ArcServer not found";
+        }
+#ifdef SERVER_IP
+        if (!useEndpoint && result.status != PanelDiscovery::Status::Multiple) {
+          useEndpoint = address.fromString(SERVER_IP) || WiFi.hostByName(SERVER_IP, address) == 1;
+          port = ARC_SERVER_FALLBACK_PORT;
+          if (useEndpoint) logMessage("Using configured ArcServer fallback");
+        }
+#endif
+        if (useEndpoint) {
+          logMessage("Connecting TCP to " + address.toString() + ":" + String(port));
+          if (client.connect(address, port, 2000)) {
+            logMessage("TCP connected");
+            if (!SendBuildInfo()) {
+              logMessage("BuildInfo send failed; reconnecting");
+              arcConnectionStatus = "ArcServer send failed";
+              client.stop();
+            }
+            lastSend = millis() - SEND_MS;
+            dirty = true;
+          } else {
+            arcConnectionStatus = "ArcServer TCP failed";
+            logMessage("TCP connection failed: " + address.toString() + ":" + String(port));
           }
-          lastSend = millis() - SEND_MS;
-          dirty = true;
-        } else logMessage("TCP connection failed");
+        } else {
+          logMessage(arcConnectionStatus);
+        }
       }
     } else {
       if (now - lastSend >= SEND_MS) {

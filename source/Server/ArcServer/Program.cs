@@ -9,8 +9,17 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting;
 using ArcServer;
 using ArcPanel.Server;
+using metalTools.ServiceDiscovery.Mdns;
 
-const int port = 5000;
+const int defaultPort = 5000;
+var portSetting = Environment.GetEnvironmentVariable("ARC_PANEL_PORT");
+int port = portSetting is null ? defaultPort : int.Parse(portSetting);
+if (port is < 0 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+const string panelServiceType = "_arcpanel._tcp";
+var instanceName = Environment.GetEnvironmentVariable("ARC_MDNS_INSTANCE") ?? $"ArcServer on {Environment.MachineName}";
+bool mdnsEnabled = Environment.GetEnvironmentVariable("ARC_MDNS_ENABLED") != "0";
+IAsyncDisposable? announcement = null;
+var discoveryStatus = new DiscoveryStatus(panelServiceType, instanceName, null, mdnsEnabled ? "Starting" : "Disabled", null);
 const int maxLineLength = 4096;
 var clients = new ConcurrentDictionary<string, DateTimeOffset>();
 var temperatureUnits = new ConcurrentDictionary<string, string>();
@@ -19,6 +28,7 @@ var logGate = new object();
 var logDirectory = Environment.GetEnvironmentVariable("ARC_LOG_DIRECTORY");
 if (string.IsNullOrWhiteSpace(logDirectory))
     logDirectory = Path.Combine(AppContext.BaseDirectory, "logs");
+var mdns = MdnsDiscovery.OnLocalNetwork().WithLogger(Log);
 var configPath = Environment.GetEnvironmentVariable("ARC_CONFIG_PATH");
 if (string.IsNullOrWhiteSpace(configPath))
     configPath = Path.Combine(AppContext.BaseDirectory, "ArcPanelConfig.json");
@@ -48,6 +58,26 @@ webBuilder.WebHost.UseUrls(apiUrls);
 var api = webBuilder.Build();
 api.MapGet("/api/arc-ids", () => Results.Ok(registry.GetArcIds()));
 api.MapGet("/api/devices", () => Results.Ok(registry.GetDevices()));
+api.MapGet("/api/diagnostics/discovery", () => Results.Ok(Volatile.Read(ref discoveryStatus)));
+api.MapGet("/api/diagnostics/discovery/browse", async (bool? allTypes, CancellationToken ct) =>
+{
+    try
+    {
+        if (allTypes == true)
+            return Results.Ok(new { outcome = "Completed", serviceTypes = await mdns.BrowseTypesAsync(ct) });
+
+        var matches = await mdns.FindAsync(panelServiceType, ct);
+        return Results.Ok(new
+        {
+            outcome = matches.Count == 0 ? "NoMatches" : "Found",
+            endpoints = matches.Select(item => new { item.Instance, item.Host, address = item.Address.ToString(), item.Port })
+        });
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        return Results.Ok(new { outcome = "ProviderError", error = ex.Message });
+    }
+});
 api.MapGet("/api/status", () =>
 {
     var haSnapshot = ha.Current;
@@ -129,7 +159,21 @@ try
     _ = feeds.RunAsync(shutdown.Token, Log);
     _ = ha.RunAsync(shutdown.Token, Log);
     listener.Start();
-    Log($"ArcServer listening on TCP {port}");
+    int actualPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+    Volatile.Write(ref discoveryStatus, discoveryStatus with { ListenerPort = actualPort });
+    Log($"ArcServer listening on TCP {actualPort}");
+    if (mdnsEnabled)
+    {
+        try
+        {
+            announcement = await mdns.AdvertiseAsync(instanceName, panelServiceType, actualPort, shutdown.Token);
+            Volatile.Write(ref discoveryStatus, discoveryStatus with { Announcement = "Established" });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Volatile.Write(ref discoveryStatus, discoveryStatus with { Announcement = "Failed", Error = ex.Message });
+        }
+    }
     while (!shutdown.IsCancellationRequested)
     {
         TcpClient client;
@@ -141,7 +185,11 @@ try
 }
 catch (OperationCanceledException) { }
 catch (Exception ex) { Log($"Server fatal: {ex}"); Environment.ExitCode = 1; }
-finally { listener.Stop(); await api.StopAsync(); Log("ArcServer stopped."); }
+finally
+{
+    try { if (announcement is not null) await announcement.DisposeAsync(); }
+    finally { listener.Stop(); await api.StopAsync(); Log("ArcServer stopped."); }
+}
 
 /// <summary>Processes a connected ArcUnit's newline-delimited JSON messages until disconnect.</summary>
 async Task HandleClientAsync(TcpClient client)
@@ -378,3 +426,6 @@ async Task SaveBuildInfoAsync(string deviceId, JsonElement root)
 
 public sealed record ArcAssignmentRequest(string ArcId, string DeviceIdentity);
 
+
+internal sealed record DiscoveryStatus(string ServiceType, string InstanceName, int? ListenerPort,
+    string Announcement, string? Error);

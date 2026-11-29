@@ -13,6 +13,13 @@ public sealed class ArcApiClient(HttpClient http)
     public async Task<ArcServerStatus?> GetStatusAsync(CancellationToken cancellationToken = default)
         => await http.GetFromJsonAsync<ArcServerStatus>("api/status", cancellationToken);
 
+    public Task<ArcDiscoveryStatus?> GetDiscoveryStatusAsync(CancellationToken cancellationToken = default)
+        => http.GetFromJsonAsync<ArcDiscoveryStatus>("api/diagnostics/discovery", cancellationToken);
+
+    public Task<ArcDiscoveryBrowse?> BrowseDiscoveryAsync(bool allTypes = false, CancellationToken cancellationToken = default)
+        => http.GetFromJsonAsync<ArcDiscoveryBrowse>(
+            allTypes ? "api/diagnostics/discovery/browse?allTypes=true" : "api/diagnostics/discovery/browse", cancellationToken);
+
     public async Task<HttpResponseMessage> CreateArcIdAsync(ArcIdInput input, CancellationToken cancellationToken = default)
         => await http.PostAsJsonAsync("api/arc-ids", input, cancellationToken);
 
@@ -40,3 +47,8 @@ public sealed record ArcServerStatus(DateTimeOffset StartedUtc, long UptimeSecon
     string HomeAssistantStatus, string HomeAssistantVersion, double? GuestBedroomTempF,
     double? GuestBedroomSetpointF, bool? GuestFloorOn, string InformationLocation,
     DateTimeOffset? WeatherUpdated, DateTimeOffset? NewsUpdated, string[] Alerts);
+
+public sealed record ArcDiscoveryStatus(string ServiceType, string InstanceName, int? ListenerPort,
+    string Announcement, string? Error);
+public sealed record ArcDiscoveryEndpoint(string Instance, string Host, string Address, int Port);
+public sealed record ArcDiscoveryBrowse(string Outcome, ArcDiscoveryEndpoint[]? Endpoints, string[]? ServiceTypes, string? Error);

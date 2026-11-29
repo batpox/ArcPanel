@@ -3,5 +3,10 @@
 // Secrets.h is intentionally excluded from Git.
 #define WIFI_SSID "YOUR_WIFI_NAME"
 #define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
-#define SERVER_IP "192.168.1.100"
 
+// Optional. Required only to pick among multiple advertised ArcServers.
+// #define ARC_SERVER_INSTANCE "House ArcServer"
+
+// Optional legacy endpoint used when discovery finds no usable result.
+// #define SERVER_IP "192.168.1.100"
+// #define ARC_SERVER_FALLBACK_PORT 5000

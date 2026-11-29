@@ -31,7 +31,7 @@ docs/
 ## Getting started
 
 1. Open `source/Server/ArcServer.slnx` in Visual Studio 2026 and run ArcServer and Arc as separate projects (or set both as startup projects). ArcServer listens for panels on TCP 5000 and exposes its local management API on port 5081. Arc serves its browser UI on port 5080 and prints a temporary management PIN at startup.
-2. Copy `source/Client/ArcPanel/Secrets.example.h` to `Secrets.h`, then enter Wi-Fi credentials and the server's LAN IPv4 address. The panel's Arc ID and room configuration are assigned through its touchscreen and ArcServer.
+2. Copy `source/Client/ArcPanel/Secrets.example.h` to `Secrets.h`, then enter Wi-Fi credentials. The panel discovers ArcServer over DNS-SD. See [LAN discovery and installation diagnostics](docs/Discovery.md) for the host provider and optional overrides. The panel's Arc ID and room configuration are assigned through its touchscreen and ArcServer.
 3. Install **GFX Library for Arduino** and **ArduinoJson 7** from Arduino IDE Library Manager. Open `ArcPanel.ino`, select **ESP32S3 Dev Module**, enable **USB CDC On Boot**, upload and monitor at **115200 baud**.
 4. Allow private-LAN inbound access to ArcServer TCP **5000** and Arc HTTP **5080** in Windows Firewall. The management API defaults to loopback port **5081**.
 
