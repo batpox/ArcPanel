@@ -15,7 +15,8 @@ public:
     esp_err_t error;
   };
 
-  bool Start(const String& hostname) {
+  bool Start(const String& hostname, MetalTools::MdnsDiscovery::Logger logger) {
+    this->logger = logger;
     if (!initialized) initialized = discovery.Begin(hostname.c_str());
     if (!initialized) return false;
     if (!queue) queue = xQueueCreate(1, sizeof(Result));
@@ -32,6 +33,12 @@ private:
       Result result{Status::NotFound, 0, 0, answer.error};
       if (answer.error != ESP_OK) result.status = Status::Failed;
       else {
+        if (self.logger) {
+          for (const auto& endpoint : answer.endpoints) {
+            self.logger("Discovered " + endpoint.instance + " at " +
+                        endpoint.address.toString() + ":" + String(endpoint.port));
+          }
+        }
         const MetalTools::MdnsEndpoint* selected = nullptr;
         for (const auto& endpoint : answer.endpoints) {
 #ifdef ARC_SERVER_INSTANCE
@@ -54,6 +61,7 @@ private:
   }
 
   MetalTools::MdnsDiscovery discovery;
+  MetalTools::MdnsDiscovery::Logger logger = nullptr;
   QueueHandle_t queue = nullptr;
   bool initialized = false;
 };

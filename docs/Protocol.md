@@ -26,7 +26,11 @@ operational `-1` Arc ID may issue setpoint commands. The configuration names
 the value argument and minimum/maximum accepted temperatures. The server calls
 only `input_number.set_value`; it does not command a relay. The response
 is an `ack` containing the `commandId`, `commandAccepted`, and `commandResult`.
-An unacknowledged or rejected command remains pending on the panel and is retried.
+An unacknowledged or rejected command is retried within the same healthy session.
+If the session is lost, the panel discards pending commands and waits for a
+heartbeat ACK and a setpoint snapshot for its assigned room before accepting
+new changes. See [LAN discovery](Discovery.md#losing-and-recovering-the-arcserver-connection)
+for the heartbeat timeout and offline fallback.
 
 Example configuration:
 ```json
