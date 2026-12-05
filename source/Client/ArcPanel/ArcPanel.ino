@@ -23,6 +23,14 @@ PanelDiscovery panelDiscovery;
 bool browsingArcServer = false;
 String arcConnectionStatus = "Looking for ArcServer";
 static constexpr unsigned long SEND_MS = 2000;
+#ifdef ARC_OFFLINE_SETPOINT_F
+static constexpr float OFFLINE_SETPOINT_F = ARC_OFFLINE_SETPOINT_F;
+static_assert(OFFLINE_SETPOINT_F >= 50.0f && OFFLINE_SETPOINT_F <= 85.0f,
+              "ARC_OFFLINE_SETPOINT_F must be within the panel setpoint range");
+#else
+static constexpr float OFFLINE_SETPOINT_F = NAN;
+#endif
+static constexpr unsigned long HEARTBEAT_TIMEOUT_MS = 12000;
 static constexpr unsigned long RETRY_MS = 5000;
 static constexpr size_t MAX_REPLY = 4096;
 static constexpr int SCREEN_W = 240, SCREEN_H = 320;
@@ -42,8 +50,10 @@ uint8_t assignmentCount = 0;
 uint8_t assignmentPage = 0, assignmentPageCount = 1;
 bool assignmentPending = false;
 unsigned long lastSend = 0, lastRetry = 0, lastWifiRetry = 0;
+unsigned long heartbeatDeadlineBase = 0;
+bool arcSessionOpen = false, heartbeatConfirmed = false;
 unsigned long lastAck = 0, lastDraw = 0, lastTouch = 0, setpointChangedAt = 0;
-float roomTemp = NAN, roomHumidity = NAN, setpoint = 70.0f;
+float roomTemp = NAN, roomHumidity = NAN, setpoint = OFFLINE_SETPOINT_F;
 int8_t guestFloorState = -1; // -1 unknown, 0 off, 1 on
 float outsideTemp = NAN, outsideHumidity = NAN;
 String headlines[4] = {"Waiting for news...", "", "", ""};
@@ -74,6 +84,10 @@ static constexpr uint16_t WEATHER_BLUE = 0x4DDF, FINANCE_GREEN = 0x07E0, HA_CYAN
 uint8_t selectedTab = 0;
 const char* tabNames[] = {"Room", "House", "News", "Settings"};
 
+bool canChangeSetpoint() {
+  return heartbeatConfirmed && haveHaInfo && isOperational && assignmentEnabled;
+}
+
 /**
  * @brief Writes an uptime-stamped message to the serial monitor.
  * @param message message input or output value.
@@ -81,6 +95,34 @@ const char* tabNames[] = {"Room", "House", "News", "Settings"};
 void logMessage(const String& message) {
   unsigned long ms = millis();
   Serial.printf("[%lu.%03lu] %s\n", ms / 1000, ms % 1000, message.c_str());
+}
+
+void resetSetpoint() {
+  haveHaInfo = false;
+  haSetpoint = NAN;
+  setpoint = OFFLINE_SETPOINT_F;
+  pendingSetpoint = false;
+  awaitingSetpointAck = false;
+  pendingCommandId = "";
+  pendingCommandValue = NAN;
+  lastCommandSentAt = 0;
+}
+
+void closeArcSession(const char* reason) {
+  client.stop();
+  receiveBuffer = "";
+  arcSessionOpen = false;
+  heartbeatConfirmed = false;
+  lastAck = 0;
+  roomTemp = NAN;
+  guestFloorState = -1;
+  resetSetpoint();
+  assignmentPending = false;
+  assignmentCount = 0;
+  arcConnectionStatus = reason;
+  lastRetry = millis() - RETRY_MS;
+  dirty = true;
+  logMessage(reason);
 }
 
 /**
@@ -351,15 +393,16 @@ void drawContent() {
     drawText(24, 228, String(temperatureUnits), GREEN_TEXT, 2);
     drawText(17, 259, isnan(roomHumidity) ? "RH --" : "RH " + String(roomHumidity, 0) + "%", MUTED);
     // Two large touch targets, with the requested temperature between them.
-    bool canChangeSetpoint = isOperational && assignmentEnabled;
-    gfx->fillRoundRect(135, 175, 85, 31, 9, canChangeSetpoint ? ACCENT : PANEL);
-    drawChevron(177, 190, true, canChangeSetpoint ? BG : MUTED);
-    drawText(132, 212, !haveHaInfo && !pendingSetpoint ? "--" : String(displayTemp(setpoint), 1), WHITE_TEXT, 2);
+    bool editable = canChangeSetpoint();
+    gfx->fillRoundRect(135, 175, 85, 31, 9, editable ? ACCENT : PANEL);
+    drawChevron(177, 190, true, editable ? BG : MUTED);
+    drawText(132, 212, isnan(setpoint) ? "--" : String(displayTemp(setpoint), 1), WHITE_TEXT, 2);
     drawText(206, 217, String(temperatureUnits), MUTED);
-    gfx->fillRoundRect(135, 232, 85, 31, 9, canChangeSetpoint ? ACCENT : PANEL);
-    drawChevron(177, 247, false, canChangeSetpoint ? BG : MUTED);
+    gfx->fillRoundRect(135, 232, 85, 31, 9, editable ? ACCENT : PANEL);
+    drawChevron(177, 247, false, editable ? BG : MUTED);
     if (pendingSetpoint) drawText(129, 267, "Pending", ACCENT);
-    else if (!canChangeSetpoint) drawText(129, 267, "Read-only", MUTED);
+    else if (!haveHaInfo && !isnan(setpoint)) drawText(129, 267, "Fallback", MUTED);
+    else if (!editable) drawText(129, 267, "Read-only", MUTED);
     else drawText(129, 273, guestFloorState < 0 ? "Heat: --" : (guestFloorState ? "Heat: ON" : "Heat: OFF"), MUTED);
   } else if (selectedTab == 1) {
     drawText(12, 76, "ARC House", ACCENT, 2);
@@ -405,11 +448,11 @@ void updateSettingsTelemetry() {
  */
 void drawStatus() {
   String status = WiFi.status() != WL_CONNECTED ? "Wi-Fi offline" :
-                  client.connected() ? "TCP connected" : arcConnectionStatus;
+                  heartbeatConfirmed ? "ArcServer online" : arcConnectionStatus;
   if (status == lastStatus) return;
   gfx->fillRect(0, 295, SCREEN_W, 25, BG);
   gfx->drawFastHLine(0, 295, SCREEN_W, PANEL);
-  drawText(9, 303, status, client.connected() ? GREEN_TEXT : MUTED);
+  drawText(9, 303, status, heartbeatConfirmed ? GREEN_TEXT : MUTED);
   lastStatus = status;
 }
 
@@ -448,12 +491,20 @@ void handleServerMessage(const String& line) {
   if (error) { logMessage(String("Invalid server JSON: ") + error.c_str()); return; }
   const char* type = doc["type"] | "";
   if (strcmp(type, "ack") == 0) {
+    if (deviceId != (doc["deviceId"] | "")) return;
+    const bool heartbeatAck = strcmp(doc["requestType"] | "", "heartbeat") == 0;
     lastAck = millis();
+    if (heartbeatAck) {
+      if (!heartbeatConfirmed) logMessage("ArcServer heartbeat confirmed");
+      heartbeatConfirmed = true;
+      heartbeatDeadlineBase = lastAck;
+    }
     if (doc["operational"].is<bool>()) isOperational = doc["operational"].as<bool>();
     if (doc["assignmentEnabled"].is<bool>()) assignmentEnabled = doc["assignmentEnabled"].as<bool>();
     if (doc["arcId"].is<const char*>()) {
       String assignedArcId = doc["arcId"].as<String>();
       if (assignedArcId != panelId) {
+        resetSetpoint();
         panelId = assignedArcId;
         preferences.putString("ArcID", panelId);
       }
@@ -471,7 +522,8 @@ void handleServerMessage(const String& line) {
       }
       assignmentPending = false;
       dirty = true;
-    } else if (doc["arcId"].isNull() && doc["requestType"].as<String>() == "heartbeat") {
+    } else if (doc["arcId"].isNull() && heartbeatAck) {
+      if (!panelId.isEmpty()) resetSetpoint();
       panelId = "";
       roomId = "";
       roomName = "Unassigned";
@@ -536,7 +588,7 @@ void handleServerMessage(const String& line) {
     JsonArray stories = doc["headlines"].as<JsonArray>();
     for (int i = 0; i < 4; ++i) headlines[i] = i < stories.size() ? stories[i].as<String>() : "";
     if (selectedTab == 2) refreshContent();
-  } else if (strcmp(type, "ha-info") == 0) {
+  } else if (strcmp(type, "ha-info") == 0 && heartbeatConfirmed) {
     String newHaStatus = doc["status"] | "Not configured";
     String newHaVersion = doc["version"] | "Unknown";
     float newLiving = doc["livingRoomTempF"].is<double>() || doc["livingRoomTempF"].is<int>() ? doc["livingRoomTempF"].as<float>() : NAN;
@@ -552,6 +604,7 @@ void handleServerMessage(const String& line) {
     haKitchenF = newKitchen;
     haAlerts = newHaAlerts;
     if (haChanged && selectedTab == 1) { tickerStart = millis(); refreshContent(); }
+    if (roomId != (doc["roomId"] | "")) return;
     // HA owns the authoritative GuestBedroom room temperature and relay state.
     if (roomId == "GuestBedroom") {
       float newTemp = doc["roomTempF"].is<float>() || doc["roomTempF"].is<double>() ||
@@ -564,12 +617,18 @@ void handleServerMessage(const String& line) {
       guestFloorState = newFloor;
       if (changed && selectedTab == 0) refreshContent();
     }
-    if (doc["setpointF"].is<double>() || doc["setpointF"].is<int>()) {
-      haSetpoint = doc["setpointF"].as<float>();
+    const float reportedSetpoint = doc["setpointF"] | NAN;
+    if (isfinite(reportedSetpoint)) {
+      // Preserve an adjustment queued during this session.
+      if (!pendingSetpoint && (!haveHaInfo || fabsf(setpoint - reportedSetpoint) > 0.01f)) {
+        setpoint = reportedSetpoint;
+        dirty = true;
+      }
       haveHaInfo = true;
-      // Don't overwrite a local adjustment waiting to be transmitted.
-      if (!pendingSetpoint && fabsf(setpoint - haSetpoint) > 0.01f) { setpoint = haSetpoint; if (selectedTab == 0) refreshContent(); }
-
+      haSetpoint = reportedSetpoint;
+    } else if (haveHaInfo) {
+      resetSetpoint();
+      dirty = true;
     }
   }
 }
@@ -603,7 +662,7 @@ void requestArcIdPage(uint8_t page) {
   request["page"] = page;
   String payload;
   serializeJson(request, payload);
-  if (client.connected() && client.println(payload) > 0) {
+  if (heartbeatConfirmed && client.connected() && client.println(payload) > 0) {
     assignmentPending = true;
     logMessage("TX: " + payload);
     refreshContent();
@@ -635,7 +694,7 @@ void pollTouch(unsigned long now) {
         claim["arcId"] = assignmentArcIds[index];
         String payload;
         serializeJson(claim, payload);
-        if (client.connected() && client.println(payload) > 0) {
+        if (heartbeatConfirmed && client.connected() && client.println(payload) > 0) {
           assignmentPending = true;
           logMessage("TX: " + payload);
           refreshContent();
@@ -657,7 +716,7 @@ void pollTouch(unsigned long now) {
       logMessage(String("TemperatureUnits changed to ") + temperatureUnits);
       refreshContent();
     }
-  } else if (selectedTab == 0 && isOperational && assignmentEnabled) {
+  } else if (selectedTab == 0 && canChangeSetpoint()) {
     // Half-degree increments in selected units; wire protocol remains Fahrenheit.
     if (x >= 130 && x <= 225) {
       float step = temperatureUnits == 'C' ? 1.8f : 1.0f; // HA helper uses 1°F steps
@@ -717,11 +776,9 @@ void setup() {
  */
 void loop() {
   unsigned long now = millis();
-  pollTouch(now);
   if (WiFi.status() != WL_CONNECTED) {
     if (wasWifiConnected) { logMessage("Wi-Fi disconnected"); wasWifiConnected = false; dirty = true; }
-    client.stop();
-    receiveBuffer = "";
+    if (arcSessionOpen) closeArcSession("Wi-Fi offline");
     if (now - lastWifiRetry >= RETRY_MS) {
       lastWifiRetry = now;
       WiFi.disconnect();
@@ -734,14 +791,17 @@ void loop() {
       dirty = true;
       logMessage("Wi-Fi connected: " + WiFi.localIP().toString());
     }
-    if (!client.connected()) {
-      client.stop();
-      receiveBuffer = "";
+    if (arcSessionOpen && !client.connected()) closeArcSession("ArcServer disconnected");
+    else if (arcSessionOpen && now - heartbeatDeadlineBase >= HEARTBEAT_TIMEOUT_MS) {
+      closeArcSession("ArcServer heartbeat timed out");
+    }
+    now = millis();
+    if (!arcSessionOpen) {
       PanelDiscovery::Result result{PanelDiscovery::Status::Failed, 0, 0, ESP_FAIL};
       bool complete = browsingArcServer && panelDiscovery.Take(result);
       if (!browsingArcServer && now - lastRetry >= RETRY_MS) {
         lastRetry = now;
-        browsingArcServer = panelDiscovery.Start(deviceId);
+        browsingArcServer = panelDiscovery.Start(deviceId, logMessage);
         if (browsingArcServer) arcConnectionStatus = "Looking for ArcServer";
         else {
           logMessage("mDNS startup failed");
@@ -772,13 +832,12 @@ void loop() {
         if (useEndpoint) {
           logMessage("Connecting TCP to " + address.toString() + ":" + String(port));
           if (client.connect(address, port, 2000)) {
+            arcSessionOpen = true;
+            arcConnectionStatus = "Waiting for heartbeat";
             logMessage("TCP connected");
-            if (!SendBuildInfo()) {
-              logMessage("BuildInfo send failed; reconnecting");
-              arcConnectionStatus = "ArcServer send failed";
-              client.stop();
-            }
-            lastSend = millis() - SEND_MS;
+            if (!SendBuildInfo()) closeArcSession("BuildInfo send failed");
+            heartbeatDeadlineBase = millis();
+            lastSend = heartbeatDeadlineBase - SEND_MS;
             dirty = true;
           } else {
             arcConnectionStatus = "ArcServer TCP failed";
@@ -803,15 +862,13 @@ void loop() {
         String payload;
         serializeJson(hb, payload);
         if (client.println(payload) == 0) {
-          logMessage("TCP send failed");
-          client.stop();
-          dirty = true;
+          closeArcSession("TCP send failed");
         } else {
           ++heartbeatCount;
           logMessage("TX: " + payload);
           if (selectedTab == 3) updateSettingsTelemetry();
         }
-        bool sendSetpointCommand = pendingSetpoint && now - setpointChangedAt >= 3000 &&
+        bool sendSetpointCommand = canChangeSetpoint() && pendingSetpoint && now - setpointChangedAt >= 3000 &&
           ((!awaitingSetpointAck && lastCommandSentAt == 0) || now - lastCommandSentAt >= 10000);
         if (sendSetpointCommand && client.connected()) {
           JsonDocument command;
@@ -827,9 +884,7 @@ void loop() {
           String commandPayload;
           serializeJson(command, commandPayload);
           if (client.println(commandPayload) == 0) {
-            logMessage("Setpoint command send failed");
-            client.stop();
-            dirty = true;
+            closeArcSession("Setpoint command send failed");
           } else {
             awaitingSetpointAck = true;
             pendingCommandValue = setpoint;
@@ -848,15 +903,14 @@ void loop() {
           }
           receiveBuffer = "";
         } else if (receiveBuffer.length() >= MAX_REPLY) {
-          logMessage("RX message too large; disconnecting");
-          receiveBuffer = "";
-          client.stop();
-          dirty = true;
+          closeArcSession("RX message too large");
           break;
         } else if (ch != '\r') receiveBuffer += ch;
       }
     }
   }
+  now = millis();
+  pollTouch(now);
   if (dirty) drawScreen();
   if (selectedTab == 0 && !panelId.isEmpty() && now - lastClockDraw >= 1000) { DrawRoomClock(); lastClockDraw = now; }
   else if (screenReady) drawStatus();
